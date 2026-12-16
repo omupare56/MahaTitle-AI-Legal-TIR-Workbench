@@ -1,0 +1,48 @@
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+ENV/
+.pytest_cache/
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Environment Variables, Secrets & API Settings
+.env
+.env.*
+!.env.example
+*api_settings*.json
+*secrets*.json
+*.pem
+*.key
+
+# Browser Cookies, Sessions & Playwright Temp State
+*cookie*
+*session*
+playwright/.auth/
+.browser_tmp/
+
+# Customer Documents, Uploads, Index-II Records & Generated Output
+uploads/
+customer_documents/
+output/
+IndexII_Downloads/
+*.pdf
+*.docx
+*.log
+
+# Build & Installer Artifacts
+build/
+dist/
+dist_installer/
+
+# Third-party / Proprietary Brand Assets Excluded Unless Permission Confirmed
+assets/jm_advocate_logo.png
+
