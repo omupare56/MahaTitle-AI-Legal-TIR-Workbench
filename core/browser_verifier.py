@@ -24,7 +24,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
-from core.app_paths import get_data_dir, is_frozen
+from core.app_paths import get_data_dir, is_frozen, is_vercel_or_serverless
 
 _BASE_DIR = get_data_dir()
 _OPEN_WINDOWS: List[Any] = []
@@ -485,32 +485,59 @@ def verify_open_portals_in_browser(
     1. Bombay High Court Party Name Search (AS & OS sides)
     2. CIDCO NIAMS AutoDCR Public Proposal Search (if applicable)
     """
-    from playwright.sync_api import sync_playwright
-
     target_years = years or ["2024", "2025", "2026"]
     search_terms = build_portal_search_terms(party_names, society_or_building)
     results: Dict[str, Dict[str, Any]] = {}
 
-    with sync_playwright() as p:
-        browser = _launch_chromium(p, headless=True, args=["--ignore-certificate-errors"])
-        context = browser.new_context(viewport={"width": 1280, "height": 900}, ignore_https_errors=True, accept_downloads=True)
-        page = context.new_page()
+    bhc_url = "https://bombayhighcourt.gov.in/bhc/casestatus/casenumber"
+    niams_url = "https://niams.cidcoindia.com/AutoDCR.Common2/CitizenSearch/publicsearch.aspx?sName=MH_NAINA&edFlag=0&iVal=1"
 
-        results["Bombay High Court Litigation Check"] = run_bhc_on_page(
-            page, search_terms, target_years, slow_visual=False, screenshot_dir=screenshot_dir, download_dirs=download_dirs
-        )
+    def _unavailable_results(reason: str) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {
+            "Bombay High Court Litigation Check": {
+                "status": "WARNING",
+                "details": f"{reason} Verify manually on Bombay High Court portal for parties: {', '.join(search_terms[:3]) or 'N/A'}.",
+                "source": "bombayhighcourt.gov.in (Requires Playwright / Desktop)",
+                "evidence_url": bhc_url,
+            }
+        }
         if check_niams:
-            results["CIDCO NIAMS AutoDCR Search"] = run_niams_on_page(
-                page,
-                society_or_building,
-                fallback_term=search_terms[0],
-                slow_visual=False,
-                screenshot_dir=screenshot_dir,
-                jurisdiction_hint=jurisdiction_hint,
-                download_dirs=download_dirs,
-            )
+            out["CIDCO NIAMS AutoDCR Search"] = {
+                "status": "WARNING",
+                "details": f"{reason} Verify building plans manually on CIDCO NIAMS AutoDCR for: {society_or_building or search_terms[0]}.",
+                "source": "niams.cidcoindia.com (Requires Playwright / Desktop)",
+                "evidence_url": niams_url,
+            }
+        return out
 
-        browser.close()
+    if is_vercel_or_serverless():
+        return _unavailable_results("Headless Chromium (Playwright) is not available in Vercel serverless runtime.")
+
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p:
+            browser = _launch_chromium(p, headless=True, args=["--ignore-certificate-errors"])
+            context = browser.new_context(viewport={"width": 1280, "height": 900}, ignore_https_errors=True, accept_downloads=True)
+            page = context.new_page()
+
+            results["Bombay High Court Litigation Check"] = run_bhc_on_page(
+                page, search_terms, target_years, slow_visual=False, screenshot_dir=screenshot_dir, download_dirs=download_dirs
+            )
+            if check_niams:
+                results["CIDCO NIAMS AutoDCR Search"] = run_niams_on_page(
+                    page,
+                    society_or_building,
+                    fallback_term=search_terms[0],
+                    slow_visual=False,
+                    screenshot_dir=screenshot_dir,
+                    jurisdiction_hint=jurisdiction_hint,
+                    download_dirs=download_dirs,
+                )
+
+            browser.close()
+    except Exception as exc:
+        return _unavailable_results(f"Playwright browser unavailable ({exc}).")
 
     return results
 
@@ -581,9 +608,14 @@ _PORTAL_DEFAULT_URLS: Dict[str, str] = {
 
 
 def get_runtime_desktop_info() -> Dict[str, Any]:
-    """Return whether the current process runs on Windows' interactive Default desktop or an isolated sandbox desktop."""
+    """Return whether the current process runs on an interactive desktop or an isolated/serverless runtime."""
+    if is_vercel_or_serverless():
+        return {"desktop": "vercel-serverless", "isolated": True, "serverless": True}
     if os.name != "nt":
-        return {"desktop": "posix", "isolated": False}
+        if sys.platform == "darwin":
+            return {"desktop": "macos", "isolated": False, "serverless": False}
+        has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        return {"desktop": "linux-desktop" if has_display else "headless-linux", "isolated": not has_display, "serverless": False}
     try:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
@@ -594,9 +626,9 @@ def get_runtime_desktop_info() -> Dict[str, Any]:
         desk = buf.value if ok and buf.value else "unknown"
         low = desk.lower()
         isolated = low.startswith("exebox") or low not in ("default", "winlogon", "unknown")
-        return {"desktop": desk, "isolated": isolated}
+        return {"desktop": desk, "isolated": isolated, "serverless": False}
     except Exception:
-        return {"desktop": "unknown", "isolated": False}
+        return {"desktop": "unknown", "isolated": False, "serverless": False}
 
 
 def open_url_in_system_browser(url: str) -> Dict[str, Any]:
@@ -606,15 +638,18 @@ def open_url_in_system_browser(url: str) -> Dict[str, Any]:
         return {"opened": False, "error": "Invalid portal URL"}
     desk = get_runtime_desktop_info()
     if desk.get("isolated"):
+        msg = (
+            "Cloud serverless mode cannot launch a server-side browser window; open the portal directly in your browser tab."
+            if desk.get("serverless")
+            else "Server is running inside Antigravity's background sandbox desktop; open directly via your browser tab instead, or launch START_WORKBENCH.bat on your desktop."
+        )
         return {
             "opened": False,
             "isolated_desktop": True,
+            "serverless": bool(desk.get("serverless")),
             "desktop": desk.get("desktop"),
             "url": clean_url,
-            "error": (
-                "Server is running inside Antigravity's background sandbox desktop; "
-                "open directly via your browser tab instead, or launch START_WORKBENCH.bat on your desktop."
-            ),
+            "error": msg,
         }
     try:
         if os.name == "nt":
@@ -651,16 +686,22 @@ def launch_igr_console_script(case_key: str = "demo_1", pdf_path: Optional[str] 
     clean_mode = "property" if mode in ("property", "igr_property") else "doc"
     desk = get_runtime_desktop_info()
     if desk.get("isolated"):
+        msg = (
+            "Cloud serverless mode cannot launch a local desktop terminal/Chromium process. Use the local desktop workbench for interactive IGR Chrome automation."
+            if desk.get("serverless")
+            else (
+                "Server is running inside Antigravity's isolated desktop, so CMD/Chrome cannot open on your screen. "
+                f"Double-click OPEN_IGR_SCRIPT.bat or START_WORKBENCH.bat in {_BASE_DIR}."
+            )
+        )
         return {
             "launched": False,
             "isolated_desktop": True,
+            "serverless": bool(desk.get("serverless")),
             "desktop": desk.get("desktop"),
             "case_key": case_key,
             "mode": clean_mode,
-            "error": (
-                "Server is running inside Antigravity's isolated desktop, so CMD/Chrome cannot open on your screen. "
-                f"Double-click OPEN_IGR_SCRIPT.bat or START_WORKBENCH.bat in {_BASE_DIR}."
-            ),
+            "error": msg,
         }
     args = [sys.executable, "--igr-script"] if is_frozen() else [sys.executable, "-u", script_path]
     if pdf_path and os.path.exists(pdf_path) and case_key == "upload":
@@ -2625,16 +2666,22 @@ def launch_prefilled_portal_window(portal_kind: str, params: Dict[str, str]) -> 
     resolved_fallback = (params or {}).get("url") or _PORTAL_DEFAULT_URLS.get(portal_kind, "")
     desk = get_runtime_desktop_info()
     if desk.get("isolated"):
+        msg = (
+            "Cloud serverless mode cannot pop up a visible Chromium window — opening the portal directly in your browser tab with copyable field chips instead."
+            if desk.get("serverless")
+            else (
+                "Server runs in Antigravity's isolated desktop — opening directly in your browser tab instead. "
+                f"For full auto-filled Chrome automation, double-click START_WORKBENCH.bat in {_BASE_DIR}."
+            )
+        )
         return {
             "launched": False,
             "isolated_desktop": True,
+            "serverless": bool(desk.get("serverless")),
             "desktop": desk.get("desktop"),
             "portal_kind": portal_kind,
             "url": resolved_fallback,
-            "message": (
-                "Server runs in Antigravity's isolated desktop — opening directly in your browser tab instead. "
-                f"For full auto-filled Chrome automation, double-click START_WORKBENCH.bat in {_BASE_DIR}."
-            ),
+            "message": msg,
         }
 
     base_dir = get_data_dir()

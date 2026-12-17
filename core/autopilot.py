@@ -31,7 +31,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from core import browser_verifier as browser_mod
 from core import verifier as verifier_mod
-from core.app_paths import get_data_dir
+from core.app_paths import get_data_dir, is_vercel_or_serverless
 from core.extractor import (
     _extract_sbi_compiled_details,
     build_data_from_folder_or_files,
@@ -52,6 +52,12 @@ BASE_DIR = get_data_dir()
 TMP_DIR = os.path.join(BASE_DIR, "output", ".browser_tmp")
 OUTPUT_DIR = os.path.join(BASE_DIR, "output")
 LOG_DIR = os.path.join(OUTPUT_DIR, "igr_logs")
+_AUTOPILOT_RESULT_DATA: Dict[str, Tuple[TitleInvestigationData, Dict[str, Any], str, str, str, str]] = {}
+
+
+def pop_autopilot_result_data(token: str) -> Optional[Tuple[TitleInvestigationData, Dict[str, Any], str, str, str, str]]:
+    """Pop cached (data, meta, out_filename, doc_key, rera_no, rera_id) for synchronous serverless responses."""
+    return _AUTOPILOT_RESULT_DATA.pop(token, None)
 
 
 def create_case_folder(base_output_dir: str, safe_slug: str) -> Dict[str, str]:
@@ -827,6 +833,7 @@ def _run_autopilot_worker(
         "pdf_path": pdf_path,
         "report_format": fmt,
         "desktop_isolated": isolated,
+        "serverless": bool(desk.get("serverless")),
         "stage": "phase1",
         "percent": 4,
         "current_title": "Phase 1: Reading Agreement PDF...",
@@ -1151,6 +1158,14 @@ def _run_autopilot_worker(
             pass
         snap["report_filename"] = out_filename
         snap["download_url"] = f"/download-report?filename={out_filename}"
+        if desk.get("serverless") and os.path.isfile(out_path) and os.path.getsize(out_path) <= 2 * 1024 * 1024:
+            try:
+                import base64
+
+                with open(out_path, "rb") as _df:
+                    snap["report_docx_b64"] = base64.b64encode(_df.read()).decode("ascii")
+            except Exception:
+                pass
 
         # If running inside Antigravity Preview Mode (isolated desktop), cannot pop visible Chrome
         if isolated:
@@ -1212,18 +1227,42 @@ def _run_autopilot_worker(
 
             play_alert_beep("captcha")
             _set_step("final_report", "done", f"Initial report drafted ({out_filename})")
+            is_cloud = bool(desk.get("serverless"))
             _push(
                 58,
                 "preview_guided",
                 "Phase 1 Complete — Ready for Remaining Portals",
-                "Free APIs & open checks are complete! Use the Side Guide to check remaining portals 1-by-1 (or double-click MahaTitle_Start in your folder for automatic Chrome Watch Mode).",
+                (
+                    "Free APIs & forensic checks complete! Use the Side Guide to open remaining portals directly in your browser (Playwright Chrome automation requires the desktop workbench)."
+                    if is_cloud
+                    else "Free APIs & open checks are complete! Use the Side Guide to check remaining portals 1-by-1 (or double-click MahaTitle_Start in your folder for automatic Chrome Watch Mode)."
+                ),
                 wait_cap=True,
                 alert_title="Free APIs Done — Remaining Portals Ready",
-                alert_msg="Preview Mode cannot auto-pop Chrome on your desktop. Click Open Next Portal in the side guide, or launch MahaTitle_Start for automatic live Chrome!",
+                alert_msg=(
+                    "Vercel cloud mode cannot launch a server-side Chrome window. Click Open Next Portal in the side guide to check CAPTCHA portals in your browser."
+                    if is_cloud
+                    else "Preview Mode cannot auto-pop Chrome on your desktop. Click Open Next Portal in the side guide, or launch MahaTitle_Start for automatic live Chrome!"
+                ),
                 bump_beep=True,
             )
             snap["done"] = True
             _write_autopilot_status(token, snap)
+            if is_cloud:
+                _AUTOPILOT_RESULT_DATA[token] = (
+                    data,
+                    {
+                        "ocr_used": False,
+                        "total_pages": 0,
+                        "case_key": case_key,
+                        "pdf_path": pdf_path,
+                        "matched_profile": f"Cloud Phase-1 ({fmt.upper()})",
+                    },
+                    out_filename,
+                    doc_key,
+                    rera_no,
+                    rera_id,
+                )
             return
 
         # ── PHASE 2: Visible Sequential Live Watch-Mode Chrome ───────────────
@@ -2023,8 +2062,29 @@ def start_autopilot_job(
     portal_mode: str = "full",
     file_paths: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Start a background Live Watch-Mode Autopilot run and return its polling token."""
+    """Start a background Live Watch-Mode Autopilot run and return its polling token (runs inline on serverless)."""
     token = f"auto_{uuid.uuid4().hex[:12]}"
+    desk = browser_mod.get_runtime_desktop_info()
+    if is_vercel_or_serverless():
+        _run_autopilot_worker(
+            token,
+            case_key or "upload",
+            pdf_path,
+            report_format,
+            force_recheck=force_recheck,
+            portal_mode=portal_mode,
+            file_paths=file_paths,
+        )
+        snap = get_autopilot_status(token)
+        return {
+            "success": True,
+            "token": token,
+            "portal_mode": portal_mode,
+            "desktop_isolated": bool(desk.get("isolated")),
+            "serverless": True,
+            "done": True,
+            "snapshot": snap,
+        }
     t = threading.Thread(
         target=_run_autopilot_worker,
         args=(token, case_key or "upload", pdf_path, report_format),
@@ -2032,7 +2092,13 @@ def start_autopilot_job(
         daemon=True,
     )
     t.start()
-    return {"success": True, "token": token, "portal_mode": portal_mode, "desktop_isolated": bool(browser_mod.get_runtime_desktop_info().get("isolated"))}
+    return {
+        "success": True,
+        "token": token,
+        "portal_mode": portal_mode,
+        "desktop_isolated": bool(desk.get("isolated")),
+        "serverless": False,
+    }
 
 
 def scan_inbox_dossiers(

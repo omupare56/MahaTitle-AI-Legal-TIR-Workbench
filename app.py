@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import re
@@ -12,8 +13,8 @@ from urllib.parse import quote, quote_plus
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
-from core.app_paths import get_bundle_dir, get_data_dir, get_resource_path, is_frozen
-from core.autopilot import control_autopilot, get_autopilot_status, start_autopilot_job
+from core.app_paths import get_bundle_dir, get_data_dir, get_resource_path, is_frozen, is_vercel_or_serverless
+from core.autopilot import control_autopilot, get_autopilot_status, pop_autopilot_result_data, start_autopilot_job
 from core.browser_verifier import (
     get_portal_session_status,
     get_runtime_desktop_info,
@@ -49,15 +50,14 @@ os.makedirs(CUSTOMER_DOCS_DIR, exist_ok=True)
 
 
 def _resolve_project_file(path_str: Optional[str], *, check_exists: bool = True) -> Optional[str]:
-    """Resolve a user-space or frozen-bundle file safely within allowed root directories."""
+    """Resolve a user-space or bundle file safely within allowed root directories."""
     raw = (path_str or "").strip()
     if not raw:
         return None
     roots = [os.path.realpath(BASE_DIR)]
-    if is_frozen():
-        b_real = os.path.realpath(BUNDLE_DIR)
-        if b_real not in roots:
-            roots.append(b_real)
+    b_real = os.path.realpath(BUNDLE_DIR)
+    if b_real not in roots:
+        roots.append(b_real)
     candidates = [raw] if os.path.isabs(raw) else [os.path.join(r, raw) for r in roots]
     for cand in candidates:
         real_c = os.path.realpath(cand)
@@ -73,17 +73,38 @@ _default_docx = os.path.join(OUTPUT_DIR, "Title_Investigation_Report_Demo_Case.d
 _UPLOAD_JOBS: Dict[str, Dict[str, Any]] = {}
 _UPLOAD_JOBS_LOCK = threading.Lock()
 
-# Keep default demo DOCXs present on startup without re-generating when already built
-if not os.path.exists(_default_docx):
-    _startup_data = build_demo_primary_data()
-    run_full_verification(_startup_data, live_api=False)
-    generate_title_report_docx(_startup_data, _default_docx)
-_legacy_demo_lic_docx = os.path.join(OUTPUT_DIR, "Verification_Report_Demo_Case_Flat_101.docx")
-if not os.path.exists(_legacy_demo_lic_docx):
-    _startup_lic = build_demo_primary_data()
-    _startup_lic.report_format = "lic"
-    run_full_verification(_startup_lic, live_api=False)
-    generate_title_report_docx(_startup_lic, _legacy_demo_lic_docx)
+def _ensure_demo_docx(target_name: str) -> Optional[str]:
+    """Generate built-in demo DOCX files on demand when missing (e.g. cold serverless container)."""
+    safe_name = os.path.basename(target_name or "")
+    out_path = os.path.join(OUTPUT_DIR, safe_name)
+    if os.path.isfile(out_path):
+        return out_path
+    if safe_name == "Title_Investigation_Report_Demo_Case.docx":
+        d = build_demo_primary_data()
+        run_full_verification(d, live_api=False)
+        generate_title_report_docx(d, out_path)
+        return out_path
+    if safe_name == "Verification_Report_Demo_Case_Flat_101.docx":
+        d = build_demo_primary_data()
+        d.report_format = "lic"
+        run_full_verification(d, live_api=False)
+        generate_title_report_docx(d, out_path)
+        return out_path
+    if safe_name == "TIR_Demo_Secondary_202.docx":
+        d = build_demo_secondary_data()
+        run_full_verification(d, live_api=False)
+        generate_title_report_docx(d, out_path)
+        return out_path
+    return None
+
+
+# Keep default demo DOCXs present on desktop startup; on serverless, generate lazily on demand
+if not is_vercel_or_serverless():
+    if not os.path.exists(_default_docx):
+        _ensure_demo_docx("Title_Investigation_Report_Demo_Case.docx")
+    _legacy_demo_lic_docx = os.path.join(OUTPUT_DIR, "Verification_Report_Demo_Case_Flat_101.docx")
+    if not os.path.exists(_legacy_demo_lic_docx):
+        _ensure_demo_docx("Verification_Report_Demo_Case_Flat_101.docx")
 
 # Optional display metadata overrides for local folders under customer_documents/
 _CUSTOMER_FOLDER_META: Dict[str, Dict[str, str]] = {}
@@ -232,7 +253,7 @@ def _scan_project_workspace() -> Dict[str, Any]:
 
     reference_docs: List[Dict[str, Any]] = []
     _seen_refs: set = set()
-    _ref_roots = [BASE_DIR] + ([BUNDLE_DIR] if is_frozen() and os.path.realpath(BUNDLE_DIR) != os.path.realpath(BASE_DIR) else [])
+    _ref_roots = [BASE_DIR] + ([BUNDLE_DIR] if os.path.realpath(BUNDLE_DIR) != os.path.realpath(BASE_DIR) else [])
     for _rr in _ref_roots:
         if not os.path.isdir(_rr):
             continue
@@ -608,9 +629,22 @@ def _case_json_payload(
             "download_url": dl_u,
         })
 
+    desk_info = get_runtime_desktop_info()
+    is_serverless = bool(desk_info.get("serverless") or is_vercel_or_serverless())
+    report_docx_b64: Optional[str] = None
+    if is_serverless and out_filename:
+        docx_path = os.path.join(OUTPUT_DIR, os.path.basename(out_filename))
+        if os.path.isfile(docx_path) and os.path.getsize(docx_path) <= 2 * 1024 * 1024:
+            try:
+                with open(docx_path, "rb") as df:
+                    report_docx_b64 = base64.b64encode(df.read()).decode("ascii")
+            except Exception:
+                report_docx_b64 = None
+
     payload: Dict[str, Any] = {
         "success": True,
-        "desktop_isolated": bool(get_runtime_desktop_info().get("isolated")),
+        "desktop_isolated": bool(desk_info.get("isolated")),
+        "serverless": is_serverless,
         "base_dir": BASE_DIR,
         "filename": os.path.basename(meta.get("pdf_path") or out_filename),
         "case_key": meta.get("case_key") or "upload",
@@ -669,6 +703,7 @@ def _case_json_payload(
         },
         "report_filename": out_filename,
         "download_url": f"/download-report?filename={out_filename}",
+        **({"report_docx_b64": report_docx_b64} if report_docx_b64 else {}),
         "report_html": render_sbi_report_html(data),
     }
     if extra:
@@ -676,13 +711,26 @@ def _case_json_payload(
     return payload
 
 
+def _attach_autopilot_case_payload(out: Dict[str, Any]) -> Dict[str, Any]:
+    """Attach full case_payload onto synchronous serverless autopilot responses."""
+    tok = out.get("token")
+    if tok:
+        cached = pop_autopilot_result_data(tok)
+        if cached is not None:
+            data, meta, out_filename, doc_key, rera_no, rera_id = cached
+            out["case_payload"] = _case_json_payload(data, meta, out_filename, doc_key, rera_no, rera_id)
+    return out
+
+
 @app.get("/api/health")
 async def api_health():
     """Lightweight millisecond health probe for RUN_WORKBENCH launcher (never triggers PDF parsing)."""
+    desk_info = get_runtime_desktop_info()
     return JSONResponse({
         "ok": True,
         "build": _MAHATITLE_BUILD,
-        "desktop_isolated": bool(get_runtime_desktop_info().get("isolated")),
+        "desktop_isolated": bool(desk_info.get("isolated")),
+        "serverless": bool(desk_info.get("serverless") or is_vercel_or_serverless()),
     })
 
 
@@ -924,12 +972,17 @@ async def serve_asset(filename: str):
 
 @app.get("/download-report")
 async def download_report(filename: str = "Title_Investigation_Report_Demo_Case.docx"):
-    path = os.path.join(OUTPUT_DIR, os.path.basename(filename))
+    safe_name = os.path.basename(filename)
+    path = os.path.join(OUTPUT_DIR, safe_name)
     if not os.path.exists(path):
-        return JSONResponse({"error": "File not found"}, status_code=404)
+        rebuilt = _ensure_demo_docx(safe_name)
+        if rebuilt and os.path.exists(rebuilt):
+            path = rebuilt
+        else:
+            return JSONResponse({"error": "File not found"}, status_code=404)
     return FileResponse(
         path=path,
-        filename=os.path.basename(filename),
+        filename=safe_name,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     )
 
@@ -1080,6 +1133,19 @@ async def upload_start(file: UploadFile = File(...), report_format: str = Form("
             "error": None,
             "result": None,
         }
+
+    if is_vercel_or_serverless():
+        await asyncio.to_thread(_run_upload_job, job_id, save_path, fmt)
+        with _UPLOAD_JOBS_LOCK:
+            snapshot = dict(_UPLOAD_JOBS.get(job_id) or {})
+        return JSONResponse({
+            "success": not bool(snapshot.get("error")),
+            "job_id": job_id,
+            "percent": snapshot.get("percent", 100),
+            "done": True,
+            "error": snapshot.get("error"),
+            "result": snapshot.get("result"),
+        })
 
     t = threading.Thread(target=_run_upload_job, args=(job_id, save_path, fmt), daemon=True)
     t.start()
@@ -1255,7 +1321,8 @@ async def upload_batch_start(
 
     _save_active_case("upload", primary_pdf, fmt, file_paths=saved_paths)
     if str(auto_watch).strip() == "1":
-        out = start_autopilot_job(
+        out = await asyncio.to_thread(
+            start_autopilot_job,
             case_key="upload",
             pdf_path=primary_pdf,
             report_format=fmt,
@@ -1271,7 +1338,7 @@ async def upload_batch_start(
             "file_count": len(saved_paths),
             "filename": os.path.basename(primary_pdf),
         })
-        return JSONResponse(out)
+        return JSONResponse(_attach_autopilot_case_payload(out))
 
     job_id = uuid.uuid4().hex
     with _UPLOAD_JOBS_LOCK:
@@ -1284,6 +1351,20 @@ async def upload_batch_start(
             "error": None,
             "result": None,
         }
+    if is_vercel_or_serverless():
+        await asyncio.to_thread(_run_upload_job, job_id, primary_pdf, fmt, saved_paths, not recheck)
+        with _UPLOAD_JOBS_LOCK:
+            snapshot = dict(_UPLOAD_JOBS.get(job_id) or {})
+        return JSONResponse({
+            "success": not bool(snapshot.get("error")),
+            "mode": "job",
+            "job_id": job_id,
+            "percent": snapshot.get("percent", 100),
+            "done": True,
+            "error": snapshot.get("error"),
+            "result": snapshot.get("result"),
+            "file_count": len(saved_paths),
+        })
     t = threading.Thread(
         target=_run_upload_job,
         args=(job_id, primary_pdf, fmt),
@@ -1337,7 +1418,8 @@ async def analyze_customer_folder(request: Request):
     )
     _save_active_case("upload", primary_pdf, fmt, file_paths=folder_files)
     if auto_watch:
-        out = start_autopilot_job(
+        out = await asyncio.to_thread(
+            start_autopilot_job,
             case_key="upload",
             pdf_path=primary_pdf,
             report_format=fmt,
@@ -1353,7 +1435,7 @@ async def analyze_customer_folder(request: Request):
             "file_count": len(folder_files),
             "folder_rel": folder_rel,
         })
-        return JSONResponse(out)
+        return JSONResponse(_attach_autopilot_case_payload(out))
 
     data, meta, out_filename, doc_key, rera_no, rera_id = await asyncio.to_thread(
         _build_case_payload,
@@ -1393,7 +1475,8 @@ async def autopilot_start_upload(
         shutil.copyfileobj(file.file, f)
 
     _save_active_case("upload", save_path, fmt)
-    out = start_autopilot_job(
+    out = await asyncio.to_thread(
+        start_autopilot_job,
         case_key="upload",
         pdf_path=save_path,
         report_format=fmt,
@@ -1401,7 +1484,7 @@ async def autopilot_start_upload(
         portal_mode=p_mode,
     )
     out.update({"case_key": "upload", "pdf_path": save_path, "report_format": fmt, "filename": os.path.basename(file.filename)})
-    return JSONResponse(out)
+    return JSONResponse(_attach_autopilot_case_payload(out))
 
 
 @app.post("/api/autopilot-start")
@@ -1416,7 +1499,7 @@ async def autopilot_start(request: Request):
         fmt = "sbi"
 
     resolved_pdf: Optional[str] = _resolve_project_file(pdf_path)
-    if not resolved_pdf and case_key and allow_cold_pdf_fallback:
+    if not resolved_pdf and case_key and os.path.exists(_ACTIVE_CASE_FILE):
         resolved_pdf = _preset_pdf_path(case_key)
 
     resolved_files: Optional[List[str]] = None
@@ -1431,7 +1514,8 @@ async def autopilot_start(request: Request):
 
     force_recheck = bool(body.get("force_recheck", False))
     p_mode = _normalize_portal_mode(body.get("portal_mode"))
-    out = start_autopilot_job(
+    out = await asyncio.to_thread(
+        start_autopilot_job,
         case_key=case_key,
         pdf_path=resolved_pdf,
         report_format=fmt,
@@ -1440,7 +1524,7 @@ async def autopilot_start(request: Request):
         file_paths=resolved_files,
     )
     out.update({"case_key": case_key, "pdf_path": resolved_pdf, "report_format": fmt})
-    return JSONResponse(out)
+    return JSONResponse(_attach_autopilot_case_payload(out))
 
 
 @app.get("/api/autopilot-status/{token}")
@@ -1524,15 +1608,21 @@ async def igr_session_status(token: str):
 async def igr_autostart(request: Request):
     """Zero-touch IGR: launches IGR_VISIBLE_OCR in a background thread."""
     try:
+        if is_vercel_or_serverless():
+            return JSONResponse({
+                "started": False,
+                "serverless": True,
+                "error": "Interactive IGR Chromium automation requires the local desktop workbench or a dedicated Playwright worker.",
+            }, status_code=200)
         from core.igr_visible_bridge import run_igr_visible_for_case
         body = await request.json()
-        case_key = str(body.get("case_key") or "").strip()
+        case_key = os.path.basename(str(body.get("case_key") or "").strip())
         sp = dict(body.get("search_params") or {})
         year = str(body.get("year") or sp.get("search_year") or "2024")
         doc_no = str(body.get("doc_no") or sp.get("doc_no") or "")
         if not case_key:
             return JSONResponse({"started": False, "error": "case_key required"}, status_code=400)
-        status_file = os.path.join("output", case_key, "igr_status.json")
+        status_file = os.path.join(OUTPUT_DIR, case_key, "igr_status.json")
         if os.path.exists(status_file):
             try:
                 os.remove(status_file)
@@ -1551,7 +1641,8 @@ async def igr_autostart(request: Request):
 @app.get("/api/igr-auto-status/{case_key}")
 async def igr_auto_status(case_key: str):
     """Poll status of the zero-touch IGR thread."""
-    sf = os.path.join("output", case_key, "igr_status.json")
+    safe_key = os.path.basename(case_key or "")
+    sf = os.path.join(OUTPUT_DIR, safe_key, "igr_status.json")
     if not os.path.exists(sf):
         return JSONResponse({"stage": "idle", "done": False, "success": False})
     try:
@@ -3075,10 +3166,25 @@ function applyPayloadToUI(data) {{
     document.getElementById('sbi-report-viewer').innerHTML = `<div style="max-width:980px;margin:0 auto;">${{data.report_html}}</div>`;
   }}
 
+  let docxHref = data.download_url || '';
+  if (window._LAST_DOCX_BLOB_URL) {{
+    try {{ URL.revokeObjectURL(window._LAST_DOCX_BLOB_URL); }} catch (e) {{}}
+    window._LAST_DOCX_BLOB_URL = '';
+  }}
+  if (data.report_docx_b64) {{
+    try {{
+      const binStr = atob(data.report_docx_b64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+      const blob = new Blob([bytes], {{ type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }});
+      window._LAST_DOCX_BLOB_URL = URL.createObjectURL(blob);
+      docxHref = window._LAST_DOCX_BLOB_URL;
+    }} catch (e) {{}}
+  }}
   for (const id of ['new-report-link', 'viewer-dl-btn', 'header-dl-btn']) {{
     const el = document.getElementById(id);
-    if (el && data.download_url) {{
-      el.href = data.download_url;
+    if (el && docxHref) {{
+      el.href = docxHref;
       el.download = data.report_filename || 'SBI_Title_Report.docx';
     }}
   }}
@@ -3088,10 +3194,17 @@ function applyPayloadToUI(data) {{
   }}
 
   const noticeEl = document.getElementById('desktop-mode-notice');
-  if (noticeEl) noticeEl.classList.toggle('hidden', !Boolean(data && data.desktop_isolated));
+  if (noticeEl) {{
+    noticeEl.classList.toggle('hidden', !Boolean(data && data.desktop_isolated));
+    if (data && data.serverless) {{
+      noticeEl.innerHTML = '<span class="px-2 py-0.5 rounded bg-sky-100 border border-sky-300 text-sky-950 text-[10.5px]">Cloud Mode (Vercel): PDF parsing, forensic checks, MahaRERA/PMC/PIN/OSM APIs &amp; .docx reports run live. Scanned-PDF local OCR &amp; Playwright browser automation require the desktop workbench (4.5 MB max upload).</span>';
+    }}
+  }}
   const stTxt = document.getElementById('verify-status');
   if (stTxt && data && data.desktop_isolated && !stTxt.dataset.userAction) {{
-    stTxt.innerHTML = 'Automatic checks complete! Click <strong>Open IGR Website (Copy Helper)</strong> below to check IGR in 1 click, or run <strong>MahaTitle_Start</strong> from your folder for live auto-filling Chrome.';
+    stTxt.innerHTML = data.serverless
+      ? 'Automatic cloud checks complete! Click <strong>Open IGR Website + Copy Helper</strong> to check CAPTCHA portals in your browser tab, or download the Word (.docx) report.'
+      : 'Automatic checks complete! Click <strong>Open IGR Website (Copy Helper)</strong> below to check IGR in 1 click, or run <strong>MahaTitle_Start</strong> from your folder for live auto-filling Chrome.';
   }}
   const topIgrBtn = document.getElementById('top-open-igr-btn');
   if (topIgrBtn) {{
@@ -3197,13 +3310,45 @@ function setUploadProgressUI(percent, stageText, titleText, isDone, isError) {{
   }});
 }}
 
-async function pollUploadJob(jobId, displayTitle) {{
+function applyFinishedUploadPayload(finalPayload, displayTitle) {{
   const statusDiv = document.getElementById('upload-status');
+  if (finalPayload && finalPayload.success) {{
+    if (finalPayload.workspace) WORKSPACE = finalPayload.workspace;
+    applyPayloadToUI(finalPayload);
+    renderWorkspaceTab();
+    switchTab('tab-verify');
+    const vCnt = (finalPayload.verification_checks || []).filter(c => c.status === 'VERIFIED').length;
+    setUploadProgressUI(100, `Completed! ${{vCnt}} automatic check(s) verified and Word report is ready.`, `${{displayTitle}} — Ready`, true, false);
+    if (statusDiv) statusDiv.innerHTML = `<div class="bg-emerald-50 border border-emerald-200 rounded-lg p-2.5 text-xs text-emerald-900 font-semibold"><i class="fa-solid fa-circle-check mr-1"></i> 100% Complete (${{vCnt}} verified) &amp; Word Report Ready!</div>`;
+    if (!finalPayload.desktop_isolated) {{
+      const sp_igr = (ACTIVE_CASE && ACTIVE_CASE.search_params) || {{}};
+      const yrMatch = String(sp_igr.reg_date || '').match(/(\\d{{4}})/);
+      const year_igr = (yrMatch && yrMatch[1]) || '2024';
+      const dnMatch = String(sp_igr.doc_no || '').match(/(\\d{{2,6}})/);
+      const docNo_igr = (dnMatch && dnMatch[1]) || (sp_igr.doc_no || '');
+      runIgrAutoStart(ACTIVE_CASE.case_key, sp_igr, year_igr, docNo_igr, 'IGR', 'https://freesearchigrservice.maharashtra.gov.in/');
+    }}
+  }}
+}}
+
+async function readJsonSafe(res) {{
+  const txt = await res.text();
+  try {{
+    return JSON.parse(txt);
+  }} catch (e) {{
+    if (res.status === 413) {{
+      return {{ success: false, error: 'Upload exceeds Vercel serverless 4.5 MB request limit. Please upload a smaller/compressed PDF or use the local desktop workbench.' }};
+    }}
+    return {{ success: false, error: txt ? txt.slice(0, 220) : ('HTTP ' + res.status) }};
+  }}
+}}
+
+async function pollUploadJob(jobId, displayTitle) {{
   let finalPayload = null;
   while (true) {{
     await new Promise(r => setTimeout(r, 350));
     const pRes = await fetch(`/api/upload-progress/${{encodeURIComponent(jobId)}}`);
-    const job = await pRes.json();
+    const job = await readJsonSafe(pRes);
     const pct = Number(job.percent || 0);
     setUploadProgressUI(pct, job.stage || 'Processing...', `Analyzing ${{displayTitle}}`, Boolean(job.done && !job.error), Boolean(job.error));
     const spEl = document.getElementById('sidebar-pct');
@@ -3214,23 +3359,7 @@ async function pollUploadJob(jobId, displayTitle) {{
       break;
     }}
   }}
-  if (finalPayload && finalPayload.success) {{
-    if (finalPayload.workspace) WORKSPACE = finalPayload.workspace;
-    applyPayloadToUI(finalPayload);
-    renderWorkspaceTab();
-    switchTab('tab-verify');
-    const vCnt = (finalPayload.verification_checks || []).filter(c => c.status === 'VERIFIED').length;
-    setUploadProgressUI(100, `Completed! ${{vCnt}} automatic check(s) verified and Word report is ready.`, `${{displayTitle}} — Ready`, true, false);
-    statusDiv.innerHTML = `<div class="bg-emerald-50 border border-emerald-200 rounded-lg p-2.5 text-xs text-emerald-900 font-semibold"><i class="fa-solid fa-circle-check mr-1"></i> 100% Complete (${{vCnt}} verified) &amp; Word Report Ready!</div>`;
-  if (!finalPayload.desktop_isolated) {{
-      const sp_igr = (ACTIVE_CASE && ACTIVE_CASE.search_params) || {{}};
-      const yrMatch = String(sp_igr.reg_date || '').match(/(\d{{4}})/);
-      const year_igr = (yrMatch && yrMatch[1]) || '2024';
-      const dnMatch = String(sp_igr.doc_no || '').match(/(\d{{2,6}})/);
-      const docNo_igr = (dnMatch && dnMatch[1]) || (sp_igr.doc_no || '');
-      runIgrAutoStart(ACTIVE_CASE.case_key, sp_igr, year_igr, docNo_igr, 'IGR', 'https://freesearchigrservice.maharashtra.gov.in/');
-    }}
-  }}
+  applyFinishedUploadPayload(finalPayload, displayTitle);
 }}
 
 async function uploadFile(file) {{
@@ -3240,6 +3369,20 @@ async function uploadFile(file) {{
 async function uploadFiles(fileList) {{
   const files = Array.from(fileList || []);
   if (!files.length) return;
+  if (ACTIVE_CASE && ACTIVE_CASE.serverless) {{
+    const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+    if (totalBytes > 4.2 * 1024 * 1024) {{
+      const statusDiv = document.getElementById('upload-status');
+      const mb = (totalBytes / (1024 * 1024)).toFixed(1);
+      const msg = `Selected file(s) total ${{mb}} MB, which exceeds Vercel's 4.5 MB serverless upload limit. Please compress/split the PDF under 4.2 MB or use the local desktop workbench.`;
+      if (statusDiv) {{
+        statusDiv.classList.remove('hidden');
+        statusDiv.innerHTML = `<div class="bg-rose-50 border border-rose-200 rounded-lg p-2.5 text-xs text-rose-900">${{escHtml(msg)}}</div>`;
+      }}
+      setUploadProgressUI(0, msg, 'Upload limit exceeded', true, true);
+      return;
+    }}
+  }}
   unlockAutopilotAudio();
   const autoWatch = document.getElementById('auto-watch-toggle');
   const isWatch = Boolean(autoWatch && autoWatch.checked);
@@ -3261,7 +3404,11 @@ async function uploadFiles(fileList) {{
 
     try {{
       const startRes = await fetch('/api/upload-start', {{ method: 'POST', body: formData }});
-      const startData = await startRes.json();
+      const startData = await readJsonSafe(startRes);
+      if (startData.done && startData.result) {{
+        applyFinishedUploadPayload(startData.result, singleFile.name);
+        return;
+      }}
       if (!startData.success || !startData.job_id) {{
         const errMsg = startData.error || 'Could not start upload.';
         setUploadProgressUI(0, errMsg, 'Upload failed', true, true);
@@ -3292,7 +3439,7 @@ async function uploadFiles(fileList) {{
 
   try {{
     const res = await fetch('/api/upload-batch-start', {{ method: 'POST', body: formData }});
-    const out = await res.json();
+    const out = await readJsonSafe(res);
     if (!out || !out.success) {{
       const errMsg = (out && out.error) || 'Could not start dossier upload.';
       setUploadProgressUI(0, errMsg, 'Dossier upload failed', true, true);
@@ -3302,7 +3449,9 @@ async function uploadFiles(fileList) {{
     if (out.mode === 'autopilot' && out.token) {{
       switchTab('tab-verify');
       _LAST_BEEP_SEQ = 0;
-      startAutopilotPolling(out.token, out.case_key || 'upload', out.pdf_path, fmt);
+      handleAutopilotStartResult(out, out.case_key || 'upload', out.pdf_path, fmt);
+    }} else if (out.done && out.result) {{
+      applyFinishedUploadPayload(out.result, label);
     }} else if (out.job_id) {{
       await pollUploadJob(out.job_id, label);
     }}
@@ -3337,7 +3486,7 @@ async function analyzeCustomerFolder(folderRel) {{
   const out = await res.json();
   if (out && out.success && out.mode === 'autopilot' && out.token) {{
     _LAST_BEEP_SEQ = 0;
-    startAutopilotPolling(out.token, out.case_key || 'upload', out.pdf_path, fmt);
+    handleAutopilotStartResult(out, out.case_key || 'upload', out.pdf_path, fmt);
   }} else if (out && out.success) {{
     applyPayloadToUI(out);
     refreshWorkspace();
@@ -4430,11 +4579,34 @@ async function startInboxAutopilot(folderRel, isFromBatch) {{
   const out = await res.json();
   if (out && out.success && out.token) {{
     _LAST_BEEP_SEQ = 0;
-    startAutopilotPolling(out.token, out.case_key || 'upload', out.pdf_path, fmt);
+    handleAutopilotStartResult(out, out.case_key || 'upload', out.pdf_path, fmt);
   }} else {{
     _ACTIVE_INBOX_REL = '';
     updateInboxBatchBanner();
   }}
+}}
+
+function handleAutopilotStartResult(out, caseKey, pdfPath, reportFormat) {{
+  if (out && out.done && out.snapshot) {{
+    _AUTOPILOT_TOKEN = out.token;
+    const apCard = document.getElementById('autopilot-live-card');
+    if (apCard) {{
+      apCard.classList.remove('hidden');
+      apCard.scrollIntoView({{ behavior: 'smooth', block: 'nearest' }});
+    }}
+    renderAutopilotSnapshot(out.snapshot);
+    if (out.case_payload && out.case_payload.success) {{
+      applyPayloadToUI(out.case_payload);
+      const statusDiv = document.getElementById('upload-status');
+      if (statusDiv) {{
+        const vCnt = (out.case_payload.verification_checks || []).filter(c => c.status === 'VERIFIED').length;
+        statusDiv.innerHTML = `<div class="bg-emerald-50 border border-emerald-200 rounded-lg p-2.5 text-xs text-emerald-900 font-semibold"><i class="fa-solid fa-circle-check mr-1"></i> Phase 1 Complete (${{vCnt}} verified) &amp; Word Report Ready!</div>`;
+      }}
+    }}
+    if (out.snapshot.stage === 'preview_guided') renderSidePopupPreviewQueue();
+    return;
+  }}
+  startAutopilotPolling(out.token, caseKey, pdfPath, reportFormat);
 }}
 
 async function startBatchInboxQueue() {{
@@ -4521,13 +4693,13 @@ async function startUploadWithAutopilot(file) {{
   formData.append('report_format', fmt);
   formData.append('portal_mode', getPortalMode());
   const res = await fetch('/api/autopilot-start-upload', {{ method: 'POST', body: formData }});
-  const out = await res.json();
+  const out = await readJsonSafe(res);
   if (!out.success || !out.token) {{
     statusDiv.innerHTML = `<div class="bg-rose-50 border border-rose-200 rounded-lg p-2.5 text-xs text-rose-900">Autopilot start failed: ${{escHtml(out.error || 'Unknown error')}}</div>`;
     return;
   }}
   _LAST_BEEP_SEQ = 0;
-  startAutopilotPolling(out.token, out.case_key || 'upload', out.pdf_path, fmt);
+  handleAutopilotStartResult(out, out.case_key || 'upload', out.pdf_path, fmt);
 }}
 
 async function startLiveWatchAutopilot(forceRecheck) {{
@@ -4546,10 +4718,10 @@ async function startLiveWatchAutopilot(forceRecheck) {{
       portal_mode: getPortalMode(),
     }})
   }});
-  const out = await res.json();
+  const out = await readJsonSafe(res);
   if (out && out.success && out.token) {{
     _LAST_BEEP_SEQ = 0;
-    startAutopilotPolling(out.token, out.case_key, out.pdf_path, fmt);
+    handleAutopilotStartResult(out, out.case_key, out.pdf_path, fmt);
   }}
 }}
 

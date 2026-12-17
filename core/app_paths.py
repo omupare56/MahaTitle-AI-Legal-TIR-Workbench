@@ -2,12 +2,21 @@
 
 import os
 import sys
+import tempfile
 from typing import Tuple
 
 
 def is_frozen() -> bool:
     """Return True when executing from a PyInstaller-frozen binary."""
     return bool(getattr(sys, "frozen", False))
+
+
+def is_vercel_or_serverless() -> bool:
+    """Return True when executing inside Vercel or another read-only serverless runtime."""
+    if os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"):
+        return True
+    flag = (os.environ.get("MAHATITLE_SERVERLESS") or "").strip().lower()
+    return flag in ("1", "true", "yes")
 
 
 def get_bundle_dir() -> str:
@@ -42,7 +51,13 @@ def get_data_dir() -> str:
         return target
 
     if not is_frozen():
-        return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if is_vercel_or_serverless() or not _ensure_dir_writable(repo_root):
+            serverless_dir = os.path.join(tempfile.gettempdir(), "mahatitle_data")
+            for sub in ("uploads", "output", "customer_documents"):
+                os.makedirs(os.path.join(serverless_dir, sub), exist_ok=True)
+            return os.path.abspath(serverless_dir)
+        return repo_root
 
     docs_candidate = os.path.join(os.path.expanduser("~"), "Documents", "MahaTitle AI")
     local_candidate = os.path.join(

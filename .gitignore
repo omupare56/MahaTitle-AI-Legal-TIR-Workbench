@@ -42,7 +42,7 @@ IndexII_Downloads/
 build/
 dist/
 dist_installer/
+.vercel/
 
 # Third-party / Proprietary Brand Assets Excluded Unless Permission Confirmed
 assets/jm_advocate_logo.png
-

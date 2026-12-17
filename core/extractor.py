@@ -2303,6 +2303,21 @@ def build_data_from_upload_with_meta(
                 )
             )
 
+    if ocr_used and len((text or "").strip()) < 100 and not ai_meta.get("used"):
+        findings.append(
+            AuditFinding(
+                severity="HIGH",
+                category="OCR / Scanned PDF",
+                title="Local OCR Unavailable for Image-Only Scanned PDF",
+                description=(
+                    "This PDF has no embedded text layer and no local OCR engine (Tesseract / Windows WinRT OCR) "
+                    "is available on this server. Configure a Vision AI API key (Gemini / OpenAI / Claude) in Settings "
+                    "or environment variables, or process scanned deeds in the local desktop workbench."
+                ),
+                page_ref="PDF Input",
+            )
+        )
+
     if parsed["rera_no"] == "N/A" and not parsed.get("has_oc"):
         findings.append(AuditFinding(severity="HIGH", category="RERA Compliance", title="MahaRERA Registration Number Not Detected", description="No P5XXXXXXXXXX registration number was detected in the scanned/text pages. Verify whether project requires RERA registration or has pre-RERA OC.", page_ref="PDF Scan"))
         missing_docs.append("MahaRERA Project Registration Certificate (Form C / Form F)")
