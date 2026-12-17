@@ -291,6 +291,80 @@ def _save_igr_screenshot(page_obj, screenshot_dir: Optional[str], stem: str) -> 
         return None
 
 
+def _process_index2_page(
+    target_pg,
+    pos: int,
+    structured_rows: List[Dict[str, Any]],
+    screenshot_dir: Optional[str],
+    dl_targets: List[str],
+    downloaded_docs: List[Dict[str, Any]],
+    archive_portal_page_artifacts,
+    index2_screenshots: List[str],
+    index2_records: List[Dict[str, Any]],
+    require_idx_marker: bool = False,
+) -> None:
+    """Capture Index-II proof PNG, run DOM + local OCR extraction, archive artifact, and append record."""
+    body_text = target_pg.inner_text("body")
+    if not body_text or len(body_text.strip()) <= 30:
+        try:
+            target_pg.wait_for_timeout(400)
+            body_text = target_pg.inner_text("body")
+        except Exception:
+            pass
+    if require_idx_marker:
+        is_idx_view = (
+            "htmlreport" in (target_pg.url or "").lower()
+            or "rptindex2" in (target_pg.url or "").lower()
+            or "सूची क्र" in (body_text or "")
+            or "दस्ताचा प्रकार" in (body_text or "")
+            or "nature of document" in (body_text or "").lower()
+        )
+        if not is_idx_view:
+            return
+    if not body_text or len(body_text.strip()) <= 30:
+        return
+
+    parsed_idx = parse_index2_text(body_text)
+    if not parsed_idx.get("doc_no") and structured_rows[pos].get("doc_no"):
+        parsed_idx["doc_no"] = structured_rows[pos]["doc_no"]
+    parsed_idx["source_url"] = target_pg.url
+    idx_stem = f"IGR_Index2_{parsed_idx.get('doc_no') or pos + 1}"
+    shot_p = _save_igr_screenshot(target_pg, screenshot_dir, idx_stem)
+    if shot_p:
+        index2_screenshots.append(shot_p)
+        parsed_idx["screenshot_path"] = shot_p
+
+    # Enrich sparse or image-heavy Index-II pages with non-CAPTCHA visible OCR
+    if shot_p and (not parsed_idx.get("doc_type") or not parsed_idx.get("consideration")):
+        try:
+            from core.igr_visible_bridge import read_visible_portal_content_with_ocr
+
+            ocr_res = read_visible_portal_content_with_ocr(
+                raw_text=body_text, screenshot_path=shot_p, force_ocr=False
+            )
+            ocr_parsed = ocr_res.get("parsed_index2") or {}
+            for k, v in ocr_parsed.items():
+                if v and not parsed_idx.get(k):
+                    parsed_idx[k] = v
+            parsed_idx["ocr_engine"] = ocr_res.get("ocr_engine", "dom_text")
+        except Exception:
+            pass
+
+    if archive_portal_page_artifacts is not None:
+        archive_portal_page_artifacts(
+            target_pg,
+            dl_targets,
+            downloaded_docs,
+            stem=idx_stem,
+            label=f"IGR Index-II ({parsed_idx.get('doc_no') or pos + 1})",
+            portal="IGR FreeSearch Index-II",
+            source_url=target_pg.url,
+            screenshot_path=shot_p,
+            body_text=body_text,
+        )
+    index2_records.append(parsed_idx)
+
+
 def scrape_igr_results_from_page(
     page,
     context,
@@ -383,28 +457,10 @@ def scrape_igr_results_from_page(
             try:
                 idx_page = context.new_page()
                 idx_page.goto(target_href, wait_until="domcontentloaded", timeout=15000)
-                body_text = idx_page.inner_text("body")
-                if body_text and len(body_text.strip()) > 30:
-                    parsed_idx = parse_index2_text(body_text)
-                    if not parsed_idx.get("doc_no") and structured_rows[pos].get("doc_no"):
-                        parsed_idx["doc_no"] = structured_rows[pos]["doc_no"]
-                    parsed_idx["source_url"] = idx_page.url
-                    idx_stem = f"IGR_Index2_{parsed_idx.get('doc_no') or pos + 1}"
-                    shot_p = _save_igr_screenshot(idx_page, screenshot_dir, idx_stem)
-                    if shot_p:
-                        index2_screenshots.append(shot_p)
-                        parsed_idx["screenshot_path"] = shot_p
-                    if archive_portal_page_artifacts is not None:
-                        archive_portal_page_artifacts(
-                            idx_page, dl_targets, downloaded_docs,
-                            stem=idx_stem,
-                            label=f"IGR Index-II ({parsed_idx.get('doc_no') or pos + 1})",
-                            portal="IGR FreeSearch Index-II",
-                            source_url=idx_page.url,
-                            screenshot_path=shot_p,
-                            body_text=body_text,
-                        )
-                    index2_records.append(parsed_idx)
+                _process_index2_page(
+                    idx_page, pos, structured_rows, screenshot_dir, dl_targets,
+                    downloaded_docs, archive_portal_page_artifacts, index2_screenshots, index2_records,
+                )
             except Exception:
                 pass
             finally:
@@ -445,64 +501,20 @@ def scrape_igr_results_from_page(
                             pop_page.wait_for_load_state("domcontentloaded", timeout=10000)
                         except Exception:
                             pass
-                        body_text = pop_page.inner_text("body")
-                        if not body_text or len(body_text.strip()) <= 30:
-                            pop_page.wait_for_timeout(400)
-                            body_text = pop_page.inner_text("body")
-                        if body_text and len(body_text.strip()) > 30:
-                            parsed_idx = parse_index2_text(body_text)
-                            if not parsed_idx.get("doc_no") and structured_rows[pos].get("doc_no"):
-                                parsed_idx["doc_no"] = structured_rows[pos]["doc_no"]
-                            parsed_idx["source_url"] = pop_page.url
-                            idx_stem = f"IGR_Index2_{parsed_idx.get('doc_no') or pos + 1}"
-                            shot_p = _save_igr_screenshot(pop_page, screenshot_dir, idx_stem)
-                            if shot_p:
-                                index2_screenshots.append(shot_p)
-                                parsed_idx["screenshot_path"] = shot_p
-                            if archive_portal_page_artifacts is not None:
-                                archive_portal_page_artifacts(
-                                    pop_page, dl_targets, downloaded_docs,
-                                    stem=idx_stem,
-                                    label=f"IGR Index-II ({parsed_idx.get('doc_no') or pos + 1})",
-                                    portal="IGR FreeSearch Index-II",
-                                    source_url=pop_page.url,
-                                    screenshot_path=shot_p,
-                                    body_text=body_text,
-                                )
-                            index2_records.append(parsed_idx)
+                        _process_index2_page(
+                            pop_page, pos, structured_rows, screenshot_dir, dl_targets,
+                            downloaded_docs, archive_portal_page_artifacts, index2_screenshots, index2_records,
+                        )
                     else:
                         # Same-page navigation / postback preview
                         page.wait_for_timeout(1200)
-                        body_text = page.inner_text("body")
-                        is_idx_view = (
-                            "htmlreport" in page.url.lower()
-                            or "सूची क्र" in body_text
-                            or "दस्ताचा प्रकार" in body_text
-                            or "nature of document" in body_text.lower()
+                        _process_index2_page(
+                            page, pos, structured_rows, screenshot_dir, dl_targets,
+                            downloaded_docs, archive_portal_page_artifacts, index2_screenshots, index2_records,
+                            require_idx_marker=True,
                         )
-                        if is_idx_view and len(body_text.strip()) > 30:
-                            parsed_idx = parse_index2_text(body_text)
-                            if not parsed_idx.get("doc_no") and structured_rows[pos].get("doc_no"):
-                                parsed_idx["doc_no"] = structured_rows[pos]["doc_no"]
-                            parsed_idx["source_url"] = page.url
-                            idx_stem = f"IGR_Index2_{parsed_idx.get('doc_no') or pos + 1}"
-                            shot_p = _save_igr_screenshot(page, screenshot_dir, idx_stem)
-                            if shot_p:
-                                index2_screenshots.append(shot_p)
-                                parsed_idx["screenshot_path"] = shot_p
-                            if archive_portal_page_artifacts is not None:
-                                archive_portal_page_artifacts(
-                                    page, dl_targets, downloaded_docs,
-                                    stem=idx_stem,
-                                    label=f"IGR Index-II ({parsed_idx.get('doc_no') or pos + 1})",
-                                    portal="IGR FreeSearch Index-II",
-                                    source_url=page.url,
-                                    screenshot_path=shot_p,
-                                    body_text=body_text,
-                                )
-                            index2_records.append(parsed_idx)
-                            if page.url != orig_url:
-                                page.go_back(wait_until="domcontentloaded", timeout=10000)
+                        if page.url != orig_url:
+                            page.go_back(wait_until="domcontentloaded", timeout=10000)
                 except Exception:
                     pass
                 finally:
@@ -552,17 +564,11 @@ def cross_check_igr_results(params: Dict[str, Any], extracted: Dict[str, Any]) -
             "summary": f"Live IGR FreeSearch returned 0 records for current search query (Doc: {exp_doc or 'N/A'}, Plot: {exp_plot or 'N/A'}). Verify SRO/Year or search Plot in Urban/Rest-of-Maharashtra tab.",
         }
 
-    # Run Smart Noise Filter over extracted rows
-    target_parties = [x.strip() for x in re.split(r"\s*[&,/]\s*", f"{exp_party} & {exp_vendors}") if len(x.strip()) >= 3]
-    igr_filter = IGRSmartFilter(
-        target_flat=exp_flat or "",
-        target_floor="",
-        target_building=params.get("society_name") or "",
-        target_plot=exp_plot or "",
-        target_sector=params.get("sector_no") or "",
-        target_parties=target_parties,
-    )
-    filtered = igr_filter.filter_and_rank(rows)
+    # Run Smart Noise Filter + Deduplication over extracted rows
+    from core.igr_visible_bridge import filter_and_deduplicate_igr_results
+
+    filtered = filter_and_deduplicate_igr_results(params, rows)
+    rows = filtered.get("unique_rows") or rows
 
     all_blobs = []
     for r in rows:
@@ -699,6 +705,15 @@ def cross_check_igr_results(params: Dict[str, Any], extracted: Dict[str, Any]) -
         "actionable_count": filtered.get("relevant_count", len(rows)),
         "total_rows": len(rows),
         "relevant_rows": filtered.get("relevant_records", [])[:10],
+        "smart_filter": {
+            "raw_row_count": filtered.get("raw_row_count", len(rows)),
+            "unique_count": filtered.get("unique_count", len(rows)),
+            "duplicates_removed": filtered.get("duplicates_removed", 0),
+            "relevant_count": filtered.get("relevant_count", len(rows)),
+            "noise_filtered_out_count": filtered.get("noise_filtered_out_count", 0),
+            "high_alert_count": filtered.get("high_alert_count", 0),
+            "noise_summary": filtered.get("noise_summary", ""),
+        },
         "checks": checks,
         "summary": summary,
     }

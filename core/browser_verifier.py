@@ -1513,7 +1513,8 @@ def prefill_portal_on_page(
     serial_m = re.search(r"(?:^|[-/\s])(\d{1,6})\s*[-/]\s*(20\d{2})\b", doc_no)
     doc_serial = serial_m.group(1) if serial_m else ""
     yr_m = re.search(r"\b(19\d{2}|20\d{2})\b", reg_date)
-    doc_year = serial_m.group(2) if serial_m else (yr_m.group(1) if yr_m else "2024")
+    explicit_year = _clean_val(params.get("search_year"), "")
+    doc_year = explicit_year or (serial_m.group(2) if serial_m else (yr_m.group(1) if yr_m else "2024"))
     is_raigad = "raigad" in dist.lower() or "panvel" in taluka.lower() or "kharghar" in node.lower() or "new panvel" in node.lower()
     clean_plot = _clean_igr_property_no(plot_no)
 
@@ -1577,6 +1578,13 @@ def prefill_portal_on_page(
 
             if use_doc_mode:
                 # ── IGR SEARCH #1: Document Number (दस्त निहाय) ─────────────────────
+                if params.get("use_visible_ocr_bridge"):
+                    try:
+                        from core.igr_visible_bridge import prefill_doc_mode_with_visible_ocr
+
+                        prefill_doc_mode_with_visible_ocr(page, params)
+                    except Exception:
+                        pass
                 for _tab_try in range(2):
                     try:
                         if page.locator("#ddldistrictfordoc:visible").count() > 0:
@@ -2299,7 +2307,38 @@ def _run_prefilled_window(portal_kind: str, params: Dict[str, str], status_file:
                     attach_playwright_download_listener(context, dl_dirs_win, dl_recs_win, portal_label=portal_kind.upper())
             except Exception:
                 dl_dirs_win = []
-            _write_status(status_file, {"launched": True, "stage": "browser_started", "portal_kind": portal_kind})
+            is_igr_watcher = portal_kind in ("igr", "igr_doc", "igr_property", "igr_urban", "igr_rest")
+            case_dir = params.get("case_folder") or ""
+            shots_dir: Optional[str] = None
+            case_igr_logs: Optional[str] = None
+            mapped_params: Dict[str, Any] = {}
+            proof_shots: List[Dict[str, str]] = []
+            if is_igr_watcher:
+                try:
+                    from core.igr_visible_bridge import (
+                        map_search_params_to_igr_fields,
+                        resolve_or_create_igr_case_paths,
+                    )
+
+                    mapped_params = map_search_params_to_igr_fields(params)
+                    case_paths = resolve_or_create_igr_case_paths(params)
+                    case_dir = case_paths["case_dir"]
+                    shots_dir = case_paths["screenshots_dir"]
+                    case_igr_logs = case_paths["igr_logs_dir"]
+                    if case_paths.get("downloaded_dir") and case_paths["downloaded_dir"] not in dl_dirs_win:
+                        dl_dirs_win.insert(0, case_paths["downloaded_dir"])
+                except Exception:
+                    shots_dir = None
+
+            _write_status(status_file, {
+                "launched": True,
+                "stage": "browser_started",
+                "progress_pct": 15,
+                "status_text": "Launching visible Chromium & opening IGR FreeSearch...",
+                "portal_kind": portal_kind,
+                "case_folder": case_dir,
+                "mapped_params": mapped_params,
+            })
             _bring_chromium_to_front()
 
             target_url, filled_notes, fill_warning = prefill_portal_on_page(page, portal_kind, params)
@@ -2309,6 +2348,16 @@ def _run_prefilled_window(portal_kind: str, params: Dict[str, str], status_file:
             except Exception:
                 pass
             _bring_chromium_to_front()
+
+            if is_igr_watcher and shots_dir:
+                pre_shot = _capture_proof_png(page, shots_dir, "01_IGR_Prefilled_CAPTCHA_Gate")
+                if pre_shot:
+                    proof_shots.append({
+                        "label": "IGR Portal Pre-Filled (CAPTCHA Gate)",
+                        "status": "PREFILLED",
+                        "path": pre_shot,
+                        "filename": os.path.basename(pre_shot),
+                    })
 
             def _render_igr_banner(notes_list: List[str], warn_txt: Optional[str], prompt: str) -> None:
                 try:
@@ -2340,7 +2389,6 @@ def _run_prefilled_window(portal_kind: str, params: Dict[str, str], status_file:
                 except Exception:
                     pass
 
-            is_igr_watcher = portal_kind in ("igr", "igr_doc", "igr_property", "igr_urban", "igr_rest")
             show_banner = portal_kind not in ("efiling_igr",)
             captcha_status = "waiting"
             waiting_prompt = "Enter the CAPTCHA in Chrome and click Search."
@@ -2352,11 +2400,16 @@ def _run_prefilled_window(portal_kind: str, params: Dict[str, str], status_file:
                 state = {
                     "launched": True,
                     "stage": "prefilled",
+                    "progress_pct": 45,
+                    "status_text": captcha_prompt,
                     "watching": show_banner,
                     "portal_kind": portal_kind,
                     "url": page.url if page.url != "about:blank" else target_url,
                     "filled": filled_notes,
                     "fill_warning": fill_warning,
+                    "case_folder": case_dir,
+                    "mapped_params": mapped_params,
+                    "proof_screenshots": proof_shots,
                 }
                 if is_igr_watcher:
                     state["captcha_status"] = captcha_status
@@ -2410,19 +2463,52 @@ def _run_prefilled_window(portal_kind: str, params: Dict[str, str], status_file:
                                 _write_status(status_file, {
                                     "launched": True,
                                     "stage": "extracting",
+                                    "progress_pct": 70,
+                                    "status_text": "Search results detected — extracting rows, Index-II & running OCR/Smart Filter...",
                                     "watching": True,
                                     "portal_kind": portal_kind,
                                     "url": page.url,
                                     "filled": filled_notes,
                                     "fill_warning": fill_warning,
+                                    "case_folder": case_dir,
+                                    "mapped_params": mapped_params,
+                                    "proof_screenshots": proof_shots,
                                 })
-                                eff_params = dict(params, search_mode=portal_kind)
+                                eff_params = dict(params, search_mode=portal_kind, case_folder=case_dir)
+                                res_shot = _capture_proof_png(page, shots_dir, "02_IGR_Search_Results") if shots_dir else None
+                                if res_shot and not any(x.get("path") == res_shot for x in proof_shots):
+                                    proof_shots.append({
+                                        "label": "IGR Search Results Grid",
+                                        "status": "CAPTURED",
+                                        "path": res_shot,
+                                        "filename": os.path.basename(res_shot),
+                                    })
                                 extracted = scrape_igr_results_from_page(
-                                    page, context, eff_params, download_dirs=dl_dirs_win or None
+                                    page, context, eff_params, screenshot_dir=shots_dir, download_dirs=dl_dirs_win or None
                                 )
                                 comparison = cross_check_igr_results(eff_params, extracted)
                                 doc_key = params.get("doc_key") or params.get("doc_no") or params.get("rera_no") or "ACTIVE_CASE"
-                                log_files = write_igr_audit_log(doc_key, extracted, comparison, log_dir)
+                                log_files = write_igr_audit_log(doc_key, extracted, comparison, case_igr_logs or log_dir)
+                                if case_igr_logs and case_igr_logs != log_dir:
+                                    try:
+                                        write_igr_audit_log(doc_key, extracted, comparison, log_dir)
+                                    except Exception:
+                                        pass
+                                try:
+                                    from core.igr_visible_bridge import persist_igr_visible_logs
+
+                                    vis_logs = persist_igr_visible_logs(case_igr_logs or log_dir, eff_params, extracted.get("rows") or [], comparison)
+                                    log_files.update({f"visible_{k}": v for k, v in vis_logs.items()})
+                                except Exception:
+                                    pass
+                                for ix_s in (extracted.get("index2_screenshots") or []):
+                                    if ix_s and not any(x.get("path") == ix_s for x in proof_shots):
+                                        proof_shots.append({
+                                            "label": f"Index-II Extract ({os.path.basename(ix_s)})",
+                                            "status": comparison.get("verdict") or "VERIFIED",
+                                            "path": ix_s,
+                                            "filename": os.path.basename(ix_s),
+                                        })
                                 if dl_dirs_win:
                                     try:
                                         from core.client_downloads import archive_portal_page_artifacts, write_downloaded_artifact
@@ -2433,9 +2519,10 @@ def _run_prefilled_window(portal_kind: str, params: Dict[str, str], status_file:
                                             label=f"IGR {portal_kind.upper()} Results",
                                             portal="IGR FreeSearch",
                                             source_url=page.url,
+                                            screenshot_path=res_shot,
                                             extra_lines=[comparison.get("summary") or ""],
                                         )
-                                        for lk in ("csv_path", "json_path"):
+                                        for lk in ("csv_path", "json_path", "visible_csv_path", "visible_json_path"):
                                             lp = log_files.get(lk)
                                             if lp and os.path.isfile(lp):
                                                 write_downloaded_artifact(
@@ -2464,11 +2551,17 @@ def _run_prefilled_window(portal_kind: str, params: Dict[str, str], status_file:
                                 _write_status(status_file, {
                                     "launched": True,
                                     "stage": "extracted",
+                                    "progress_pct": 100,
+                                    "status_text": comparison.get("summary") or "IGR extraction & Smart Filter complete!",
                                     "watching": True,
                                     "portal_kind": portal_kind,
                                     "url": page.url,
                                     "filled": filled_notes,
                                     "fill_warning": fill_warning,
+                                    "case_folder": case_dir,
+                                    "mapped_params": mapped_params,
+                                    "proof_screenshots": proof_shots,
+                                    "smart_filter": comparison.get("smart_filter"),
                                     "extracted": extracted,
                                     "comparison": comparison,
                                     "log_files": log_files,
