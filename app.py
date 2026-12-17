@@ -1461,64 +1461,184 @@ async def autopilot_control(request: Request):
 @app.post("/api/browser-open-prefilled")
 async def browser_open_prefilled(request: Request):
     """Open a real visible Chromium window pre-filled up to the CAPTCHA box for user completion."""
-    body = await request.json()
-    portal_kind = (body.get("portal_kind") or "igr").strip().lower()
-    search_params = body.get("search_params") or {}
-    out = await asyncio.to_thread(launch_prefilled_portal_window, portal_kind, search_params)
-    return JSONResponse(out)
+    try:
+        body = await request.json()
+        portal_kind = (body.get("portal_kind") or "igr").strip().lower()
+        search_params = dict(body.get("search_params") or {})
+        if body.get("search_year"):
+            search_params["search_year"] = str(body["search_year"]).strip()
+        if portal_kind in ("igr", "igr_doc"):
+            search_params.setdefault("use_visible_ocr_bridge", True)
+        out = await asyncio.to_thread(launch_prefilled_portal_window, portal_kind, search_params)
+        return JSONResponse(out)
+    except Exception as exc:
+        return JSONResponse({"launched": False, "error": str(exc), "message": f"Browser launch failed: {exc}"}, status_code=200)
+
+
+@app.post("/api/igr-integrated-start")
+async def igr_integrated_start(request: Request):
+    """Launch the integrated IGR_VISIBLE_OCR-backed visible Chromium workflow from the main dashboard."""
+    try:
+        from core.igr_visible_bridge import map_search_params_to_igr_fields, resolve_or_create_igr_case_paths
+
+        body = await request.json()
+        mode = (body.get("mode") or body.get("portal_kind") or "igr").strip().lower()
+        portal_kind = "igr_property" if mode in ("property", "igr_property") else "igr"
+        search_params = dict(body.get("search_params") or {})
+        if body.get("search_year"):
+            search_params["search_year"] = str(body["search_year"]).strip()
+        search_params["use_visible_ocr_bridge"] = (portal_kind == "igr")
+
+        case_paths = resolve_or_create_igr_case_paths(search_params)
+        search_params["case_folder"] = case_paths["case_dir"]
+        mapped = map_search_params_to_igr_fields(search_params)
+
+        out = await asyncio.to_thread(launch_prefilled_portal_window, portal_kind, search_params)
+        out["case_folder"] = case_paths["case_dir"]
+        out["mapped_params"] = mapped
+        return JSONResponse(out)
+    except Exception as exc:
+        return JSONResponse(
+            {"launched": False, "error": str(exc), "message": f"Integrated IGR launch error: {exc}"},
+            status_code=200,
+        )
 
 
 @app.get("/api/igr-session-status/{token}")
 async def igr_session_status(token: str):
     """Poll live post-CAPTCHA IGR extraction status for an active Chrome session."""
-    return JSONResponse(get_portal_session_status(token))
+    st = get_portal_session_status(token)
+    shots = st.get("proof_screenshots") or []
+    enriched = []
+    for sh in shots:
+        item = dict(sh)
+        sp = str(item.get("path") or "")
+        if sp:
+            item["url"] = f"/api/proof-image?path={quote(sp)}"
+        enriched.append(item)
+    if enriched:
+        st["proof_screenshots"] = enriched
+    return JSONResponse(st)
+
+@app.post("/api/igr-autostart")
+async def igr_autostart(request: Request):
+    """Zero-touch IGR: launches IGR_VISIBLE_OCR in a background thread."""
+    try:
+        from core.igr_visible_bridge import run_igr_visible_for_case
+        body = await request.json()
+        case_key = str(body.get("case_key") or "").strip()
+        sp = dict(body.get("search_params") or {})
+        year = str(body.get("year") or sp.get("search_year") or "2024")
+        doc_no = str(body.get("doc_no") or sp.get("doc_no") or "")
+        if not case_key:
+            return JSONResponse({"started": False, "error": "case_key required"}, status_code=400)
+        status_file = os.path.join("output", case_key, "igr_status.json")
+        if os.path.exists(status_file):
+            try:
+                os.remove(status_file)
+            except Exception:
+                pass
+
+        def _worker():
+            run_igr_visible_for_case(case_key, sp, year, doc_no, status_file)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return JSONResponse({"started": True, "case_key": case_key, "status_file": status_file})
+    except Exception as exc:
+        return JSONResponse({"started": False, "error": str(exc)}, status_code=200)
+
+
+@app.get("/api/igr-auto-status/{case_key}")
+async def igr_auto_status(case_key: str):
+    """Poll status of the zero-touch IGR thread."""
+    sf = os.path.join("output", case_key, "igr_status.json")
+    if not os.path.exists(sf):
+        return JSONResponse({"stage": "idle", "done": False, "success": False})
+    try:
+        with open(sf, "r", encoding="utf-8") as f:
+            return JSONResponse(json.load(f))
+    except Exception as e:
+        return JSONResponse({"stage": "error", "detail": str(e), "done": True, "success": False})
 
 
 @app.post("/api/apply-igr-session")
 async def apply_igr_session(request: Request):
     """Persist auto-extracted post-CAPTCHA IGR findings into verified_portals.json and rebuild reports."""
-    payload = await request.json()
-    token = (payload.get("token") or "").strip()
-    state = get_portal_session_status(token)
-    if state.get("stage") != "extracted":
-        return JSONResponse({"success": False, "error": "IGR results not extracted yet.", "state": state}, status_code=400)
+    try:
+        payload = await request.json()
+        token = (payload.get("token") or "").strip()
+        state = get_portal_session_status(token)
+        if state.get("stage") != "extracted":
+            return JSONResponse({"success": False, "error": "IGR results not extracted yet.", "state": state}, status_code=400)
 
-    comp = state.get("comparison") or {}
-    extracted = state.get("extracted") or {}
-    doc_key = (payload.get("doc_key") or "").strip()
-    check_name = (payload.get("check_name") or "IGR Maharashtra Index II & Encumbrance Search (13 Yrs)").strip()
-    evidence_url = payload.get("evidence_url") or state.get("url") or "https://freesearchigrservice.maharashtra.gov.in/"
-    status = (comp.get("verdict") or "VERIFIED").upper()
-    summary = comp.get("summary") or f"Extracted {comp.get('total_rows', 0)} IGR rows."
+        comp = state.get("comparison") or {}
+        extracted = state.get("extracted") or {}
+        doc_key = (payload.get("doc_key") or "").strip()
+        check_name = (payload.get("check_name") or "IGR Maharashtra Index II & Encumbrance Search (13 Yrs)").strip()
+        evidence_url = payload.get("evidence_url") or state.get("url") or "https://freesearchigrservice.maharashtra.gov.in/"
+        status = (comp.get("verdict") or "VERIFIED").upper()
+        summary = comp.get("summary") or f"Extracted {comp.get('total_rows', 0)} IGR rows."
 
-    if not doc_key:
-        return JSONResponse({"success": False, "error": "doc_key is required"}, status_code=400)
+        if not doc_key:
+            return JSONResponse({"success": False, "error": "doc_key is required"}, status_code=400)
 
-    save_manual_portal_override(
-        doc_key=doc_key,
-        check_name=check_name,
-        status=status,
-        details=summary,
-        source="freesearchigrservice.maharashtra.gov.in (Live Post-CAPTCHA Auto-Extracted)",
-        evidence_url=evidence_url,
-        extra_data={
-            "igr_rows": (extracted.get("rows") or [])[:25],
-            "index2_records": (extracted.get("index2_records") or [])[:10],
-            "log_files": state.get("log_files"),
-        },
-    )
+        proof_shots = state.get("proof_screenshots") or []
+        idx2_shots = list(extracted.get("index2_screenshots") or [])
+        main_shot = next(
+            (s.get("path") for s in proof_shots if "Results" in (s.get("label") or "")),
+            proof_shots[-1].get("path") if proof_shots else None,
+        )
+        case_folder = state.get("case_folder") or ""
 
-    active = _load_active_case_meta()
-    case_key = payload.get("case_key") or active.get("case_key")
-    pdf_path = payload.get("pdf_path") if "pdf_path" in payload else active.get("pdf_path")
-    fmt = (payload.get("report_format") or active.get("report_format") or "sbi").strip().lower()
-    data, meta, out_filename, res_doc_key, rera_no, rera_id = _build_case_payload(
-        case_key=case_key, pdf_path=pdf_path, report_format=fmt, live_api=True
-    )
-    return JSONResponse(_case_json_payload(
-        data, meta, out_filename, res_doc_key, rera_no, rera_id,
-        {"igr_extracted": extracted, "igr_comparison": comp, "log_files": state.get("log_files")},
-    ))
+        save_manual_portal_override(
+            doc_key=doc_key,
+            check_name=check_name,
+            status=status,
+            details=summary,
+            source="freesearchigrservice.maharashtra.gov.in (Live Post-CAPTCHA Auto-Extracted)",
+            evidence_url=evidence_url,
+            extra_data={
+                "igr_rows": (extracted.get("rows") or [])[:25],
+                "index2_records": (extracted.get("index2_records") or [])[:10],
+                "log_files": state.get("log_files"),
+                "smart_filter": comp.get("smart_filter") or state.get("smart_filter"),
+                **({"screenshot_path": main_shot} if main_shot else {}),
+                **({"index2_screenshots": idx2_shots} if idx2_shots else {}),
+                **({"case_folder": case_folder} if case_folder else {}),
+            },
+        )
+
+        active = _load_active_case_meta()
+        case_key = payload.get("case_key") or active.get("case_key")
+        pdf_path = payload.get("pdf_path") if "pdf_path" in payload else active.get("pdf_path")
+        fmt = (payload.get("report_format") or active.get("report_format") or "sbi").strip().lower()
+        data, meta, out_filename, res_doc_key, rera_no, rera_id = _build_case_payload(
+            case_key=case_key,
+            pdf_path=pdf_path,
+            report_format=fmt,
+            live_api=True,
+            allow_external_pdf=bool(pdf_path and os.path.isfile(str(pdf_path))),
+        )
+        if case_folder and os.path.isdir(case_folder):
+            src_docx = os.path.join(OUTPUT_DIR, out_filename)
+            if os.path.isfile(src_docx):
+                try:
+                    shutil.copy2(src_docx, os.path.join(case_folder, out_filename))
+                except Exception:
+                    pass
+        return JSONResponse(_case_json_payload(
+            data, meta, out_filename, res_doc_key, rera_no, rera_id,
+            {
+                "igr_extracted": extracted,
+                "igr_comparison": comp,
+                "log_files": state.get("log_files"),
+                "smart_filter": comp.get("smart_filter") or state.get("smart_filter"),
+                "proof_screenshots": proof_shots,
+                "case_folder": case_folder or getattr(data, "case_folder", ""),
+            },
+        ))
+    except Exception as exc:
+        return JSONResponse({"success": False, "error": str(exc)}, status_code=200)
 
 
 @app.post("/api/open-system-browser")
@@ -2339,6 +2459,41 @@ async def home():
             <span class="px-2 py-0.5 rounded bg-amber-100 border border-amber-300 text-[10.5px]">Preview Mode: for 1-click Auto-Fill Chrome, double-click <strong>MahaTitle_Start</strong> in your project folder (no black window).</span>
           </div>
         </div>
+
+        <!-- INTEGRATED IGR VISIBLE AUTOMATION & OCR WORKFLOW PANEL (Phase 2 & 3) -->
+        <div id="igr-integrated-panel" class="rounded-xl border border-indigo-200 bg-gradient-to-br from-indigo-50/70 via-white to-sky-50/70 p-3.5 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div class="flex items-center gap-2">
+                <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-600 text-white uppercase">Integrated IGR Automation</span>
+                <span id="igr-int-badge" class="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-200 text-slate-700">Idle</span>
+              </div>
+              <div id="igr-int-status" class="text-xs text-slate-700 mt-1">Select registration year &amp; mode, then launch the integrated visible Chromium workflow.</div>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <label for="igr-year-select" class="text-[11px] font-bold text-slate-600">Year:</label>
+              <select id="igr-year-select" class="text-xs border border-slate-300 rounded-lg px-2 py-1.5 bg-white text-slate-800 font-semibold" title="Select IGR Search Year"></select>
+              <select id="igr-mode-select" class="text-xs border border-slate-300 rounded-lg px-2 py-1.5 bg-white text-slate-800 font-semibold" title="Select IGR Search Tab">
+                <option value="igr">Document Number</option>
+                <option value="igr_property">Property / Plot</option>
+              </select>
+              <button type="button" id="btn-integrated-igr" onclick="startIntegratedIgrWorkflow()" class="btn btn-primary" style="padding:6px 12px;font-size:12px;">
+                <i class="fa-solid fa-browser"></i> Start Integrated IGR Search
+              </button>
+            </div>
+          </div>
+          <div class="w-full h-2 bg-slate-200 rounded-full overflow-hidden">
+            <div id="igr-int-bar" class="h-full bg-indigo-600 transition-all duration-300" style="width:0%"></div>
+          </div>
+          <div class="flex items-center justify-between text-[11px] text-slate-600">
+            <span id="igr-int-mapping" class="truncate">Mapped PDF fields will appear here.</span>
+            <span id="igr-int-pct" class="font-mono font-bold text-indigo-700 ml-2">0%</span>
+          </div>
+          <div id="igr-int-error" class="hidden text-xs px-3 py-2 rounded-lg border border-rose-300 bg-rose-50 text-rose-900 font-medium"></div>
+          <div id="igr-int-filter-stats" class="hidden grid grid-cols-2 md:grid-cols-6 gap-2 text-center text-[11px]"></div>
+          <div id="igr-int-results" class="hidden space-y-1.5"></div>
+          <div id="igr-int-shots" class="hidden grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2"></div>
+        </div>
       </div>
 
       <!-- Verification Checklist Placed Above Fold for Immediate Action -->
@@ -2945,7 +3100,45 @@ function applyPayloadToUI(data) {{
       : '<i class="fa-solid fa-up-right-from-square"></i> Open Controlled IGR Browser';
   }}
 
+  syncIgrIntegratedPanel(data);
   renderSidebar();
+}}
+
+function syncIgrIntegratedPanel(data) {{
+  const yrSel = document.getElementById('igr-year-select');
+  const mapEl = document.getElementById('igr-int-mapping');
+  const sp = (data && data.search_params) || {{}};
+  const docStr = String(sp.doc_no || '');
+  const regStr = String(sp.reg_date || '');
+  const mDocYr = docStr.match(/[-/](20\\d{{2}})\\b/) || regStr.match(/\\b(19\\d{{2}}|20\\d{{2}})\\b/);
+  const detectedYr = mDocYr ? mDocYr[1] : '2026';
+  if (yrSel && yrSel.options.length === 0) {{
+    for (let y = 2027; y >= 2000; y--) {{
+      const opt = document.createElement('option');
+      opt.value = String(y);
+      opt.textContent = String(y);
+      yrSel.appendChild(opt);
+    }}
+  }}
+  if (yrSel && !yrSel.dataset.userPicked) {{
+    yrSel.value = detectedYr;
+  }}
+  if (mapEl) {{
+    mapEl.innerText = `District: ${{sp.district || '-'}} • SRO/Node: ${{sp.node || sp.taluka || '-'}} • Doc: ${{sp.doc_no || '-'}} • Plot: ${{sp.plot_no || '-'}} • Flat: ${{sp.flat_no || '-'}} • Buyer: ${{sp.party_name || '-'}}`;
+  }}
+  const shots = (data && data.proof_screenshots) || [];
+  const shotsEl = document.getElementById('igr-int-shots');
+  if (shotsEl && shots.length > 0) {{
+    shotsEl.classList.remove('hidden');
+    shotsEl.innerHTML = shots.map(s => {{
+      const imgUrl = s.url || (s.path ? `/api/proof-image?path=${{encodeURIComponent(s.path)}}` : '');
+      if (!imgUrl) return '';
+      return `<a href="${{escHtml(imgUrl)}}" target="_blank" rel="noopener noreferrer" class="block bg-white border border-slate-200 rounded-lg p-1.5 hover:border-indigo-400">
+        <img src="${{escHtml(imgUrl)}}" alt="${{escHtml(s.label || 'Proof')}}" class="w-full h-24 object-cover rounded border border-slate-100" />
+        <div class="text-[10px] font-semibold text-slate-700 mt-1 truncate">${{escHtml(s.label || s.filename || 'Proof Screenshot')}}</div>
+      </a>`;
+    }}).join('');
+  }}
 }}
 
 function getPortalMode() {{
@@ -3029,9 +3222,13 @@ async function pollUploadJob(jobId, displayTitle) {{
     const vCnt = (finalPayload.verification_checks || []).filter(c => c.status === 'VERIFIED').length;
     setUploadProgressUI(100, `Completed! ${{vCnt}} automatic check(s) verified and Word report is ready.`, `${{displayTitle}} — Ready`, true, false);
     statusDiv.innerHTML = `<div class="bg-emerald-50 border border-emerald-200 rounded-lg p-2.5 text-xs text-emerald-900 font-semibold"><i class="fa-solid fa-circle-check mr-1"></i> 100% Complete (${{vCnt}} verified) &amp; Word Report Ready!</div>`;
-    const autoIgrEl = document.getElementById('auto-open-igr-toggle');
-    if (autoIgrEl && autoIgrEl.checked && !finalPayload.desktop_isolated) {{
-      openPrimaryIgrPortal();
+  if (!finalPayload.desktop_isolated) {{
+      const sp_igr = (ACTIVE_CASE && ACTIVE_CASE.search_params) || {{}};
+      const yrMatch = String(sp_igr.reg_date || '').match(/(\d{{4}})/);
+      const year_igr = (yrMatch && yrMatch[1]) || '2024';
+      const dnMatch = String(sp_igr.doc_no || '').match(/(\d{{2,6}})/);
+      const docNo_igr = (dnMatch && dnMatch[1]) || (sp_igr.doc_no || '');
+      runIgrAutoStart(ACTIVE_CASE.case_key, sp_igr, year_igr, docNo_igr, 'IGR', 'https://freesearchigrservice.maharashtra.gov.in/');
     }}
   }}
 }}
@@ -3414,6 +3611,188 @@ function renderIgrLiveResultHtml(comp, extracted, logFiles, dlUrl) {{
   </div>`;
 }}
 
+function updateIgrIntegratedFromState(st) {{
+  const bar = document.getElementById('igr-int-bar');
+  const pctEl = document.getElementById('igr-int-pct');
+  const stEl = document.getElementById('igr-int-status');
+  const badge = document.getElementById('igr-int-badge');
+  const errEl = document.getElementById('igr-int-error');
+  const filterEl = document.getElementById('igr-int-filter-stats');
+  const resEl = document.getElementById('igr-int-results');
+  const shotsEl = document.getElementById('igr-int-shots');
+  if (!st) return;
+
+  const pct = Number(st.progress_pct != null ? st.progress_pct : (st.stage === 'extracted' ? 100 : (st.stage === 'extracting' ? 70 : (st.stage === 'prefilled' ? 45 : 15))));
+  if (bar) bar.style.width = `${{Math.max(0, Math.min(100, pct))}}%`;
+  if (pctEl) pctEl.innerText = `${{pct}}%`;
+  if (stEl && st.status_text) stEl.innerText = st.status_text;
+
+  if (badge) {{
+    const stage = st.stage || 'running';
+    badge.innerText = stage.toUpperCase();
+    badge.className = stage === 'extracted'
+      ? 'px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800'
+      : (stage === 'error' ? 'px-2 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-800'
+      : 'px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-900');
+  }}
+
+  if (errEl) {{
+    if (st.stage === 'error' && st.error) {{
+      errEl.classList.remove('hidden');
+      errEl.innerText = `IGR Error: ${{st.error}}`;
+    }} else if (st.fill_warning) {{
+      errEl.classList.remove('hidden');
+      errEl.innerText = `Notice: ${{st.fill_warning}}`;
+    }} else {{
+      errEl.classList.add('hidden');
+    }}
+  }}
+
+  const sf = st.smart_filter || (st.comparison && st.comparison.smart_filter);
+  if (filterEl && sf) {{
+    filterEl.classList.remove('hidden');
+    filterEl.innerHTML = [
+      ['Raw Rows', sf.raw_row_count ?? 0, 'bg-slate-100 text-slate-800'],
+      ['Unique', sf.unique_count ?? 0, 'bg-indigo-100 text-indigo-800'],
+      ['Deduped', sf.duplicates_removed ?? 0, 'bg-sky-100 text-sky-800'],
+      ['Actionable', sf.relevant_count ?? 0, 'bg-emerald-100 text-emerald-800'],
+      ['High Alerts', sf.high_alert_count ?? 0, 'bg-rose-100 text-rose-800'],
+      ['Noise Cut', sf.noise_filtered_out_count ?? 0, 'bg-slate-100 text-slate-600'],
+    ].map(([lbl, val, cls]) => `<div class="rounded-lg p-1.5 ${{cls}}"><div class="text-[9.5px] uppercase font-bold opacity-80">${{lbl}}</div><div class="text-sm font-black">${{val}}</div></div>`).join('');
+  }}
+
+  const rows = (st.extracted && st.extracted.rows) || [];
+  if (resEl && rows.length > 0) {{
+    resEl.classList.remove('hidden');
+    resEl.innerHTML = rows.slice(0, 8).map(r =>
+      `<div class="text-[11px] bg-white border border-slate-200 rounded-lg px-2.5 py-1.5 flex flex-wrap justify-between gap-2">
+         <span><strong>${{escHtml(r.doc_no || '-')}}</strong> &bull; ${{escHtml(r.doc_type || '-')}} &bull; ${{escHtml(r.reg_date || '-')}}</span>
+         <span class="text-slate-600 truncate max-w-md">${{escHtml((r.parties || []).join(' / ') || r.property_description || '')}}</span>
+       </div>`
+    ).join('');
+  }}
+
+  const shots = st.proof_screenshots || [];
+  if (shotsEl && shots.length > 0) {{
+    shotsEl.classList.remove('hidden');
+    shotsEl.innerHTML = shots.map(s => {{
+      const imgUrl = s.url || (s.path ? `/api/proof-image?path=${{encodeURIComponent(s.path)}}` : '');
+      if (!imgUrl) return '';
+      return `<a href="${{escHtml(imgUrl)}}" target="_blank" rel="noopener noreferrer" class="block bg-white border border-slate-200 rounded-lg p-1.5 hover:border-indigo-400">
+        <img src="${{escHtml(imgUrl)}}" alt="${{escHtml(s.label || 'Proof')}}" class="w-full h-24 object-cover rounded border border-slate-100" />
+        <div class="text-[10px] font-semibold text-slate-700 mt-1 truncate">${{escHtml(s.label || s.filename || 'Proof Screenshot')}}</div>
+      </a>`;
+    }}).join('');
+  }}
+}}
+
+async function startIntegratedIgrWorkflow() {{
+  const btn = document.getElementById('btn-integrated-igr');
+  const yrSel = document.getElementById('igr-year-select');
+  const modeSel = document.getElementById('igr-mode-select');
+  const errEl = document.getElementById('igr-int-error');
+  if (errEl) errEl.classList.add('hidden');
+  const mode = (modeSel && modeSel.value) || 'igr';
+  const searchYear = (yrSel && yrSel.value) || '';
+  const checks = (ACTIVE_CASE && ACTIVE_CASE.verification_checks) || [];
+  let idx = checks.findIndex(c => (c.check_name || '').toLowerCase().includes('index ii'));
+  if (idx < 0) idx = 0;
+  const checkName = (checks[idx] && checks[idx].check_name) || 'IGR Maharashtra Index II & Encumbrance Search (13 Yrs)';
+
+  if (btn) {{
+    btn.disabled = true;
+    btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Launching Browser...';
+  }}
+  updateIgrIntegratedFromState({{ stage: 'launching', progress_pct: 15, status_text: 'Launching visible Chromium via IGR_VISIBLE_OCR bridge...' }});
+
+  try {{
+    const sp = Object.assign({{}}, (ACTIVE_CASE && ACTIVE_CASE.search_params) || {{}}, {{ search_year: searchYear }});
+    const res = await fetch('/api/igr-integrated-start', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ mode, search_year: searchYear, search_params: sp }})
+    }});
+    const out = await res.json();
+    if (out && out.launched && out.token) {{
+      updateIgrIntegratedFromState({{
+        stage: 'prefilled',
+        progress_pct: 45,
+        status_text: out.message || 'Pre-filled in visible Chromium — enter CAPTCHA & click Search there.',
+        fill_warning: out.warn || null,
+      }});
+      startIgrSessionWatcher(out.token, idx, checkName, out.url || 'https://freesearchigrservice.maharashtra.gov.in/');
+    }} else {{
+      updateIgrIntegratedFromState({{
+        stage: 'error',
+        progress_pct: 0,
+        status_text: 'Browser did not launch.',
+        error: (out && (out.message || out.error)) || 'Failed to launch visible Chromium.',
+      }});
+    }}
+  }} catch (err) {{
+    updateIgrIntegratedFromState({{
+      stage: 'error',
+      progress_pct: 0,
+      status_text: 'Workflow launch failed safely.',
+      error: err.message || String(err),
+    }});
+  }} finally {{
+    if (btn) {{
+      btn.disabled = false;
+      btn.innerHTML = '<i class="fa-solid fa-browser"></i> Start Integrated IGR Search';
+    }}
+  }}
+}}
+
+let _IGR_AUTO_TIMER = null;
+
+async function runIgrAutoStart(caseKey, searchParams, year, docNo, checkName, portalUrl) {{
+  const statusDiv = document.getElementById('verify-status');
+  if (statusDiv) statusDiv.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i> Zero-touch IGR starting...';
+  try {{
+    const res = await fetch('/api/igr-autostart', {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{
+        case_key: caseKey,
+        search_params: searchParams || {{}},
+        year: year || '2024',
+        doc_no: docNo || ''
+      }})
+    }});
+    const out = await res.json();
+    if (!out.started) {{
+      if (statusDiv) statusDiv.innerHTML = `<span class="text-rose-700">IGR start failed: ${{escHtml(out.error)}}</span>`;
+      return;
+    }}
+    startIgrAutoWatcher(caseKey);
+  }} catch (e) {{
+    if (statusDiv) statusDiv.innerHTML = `<span class="text-rose-700">IGR start error: ${{escHtml(e.message)}}</span>`;
+  }}
+}}
+
+function startIgrAutoWatcher(caseKey) {{
+  if (_IGR_AUTO_TIMER) clearInterval(_IGR_AUTO_TIMER);
+  const statusDiv = document.getElementById('verify-status');
+  const pollOnce = async () => {{
+    try {{
+      const res = await fetch(`/api/igr-auto-status/${{encodeURIComponent(caseKey)}}`);
+      const s = await res.json();
+      if (statusDiv && s.stage) {{
+        if (!s.done) {{
+          statusDiv.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i> IGR: <strong>${{escHtml(s.stage)}}</strong> — ${{escHtml(s.detail || '')}}`;
+        }} else if (s.success) {{
+          statusDiv.innerHTML = `<span class="text-emerald-800 font-semibold"><i class="fa-solid fa-circle-check mr-1"></i> Zero-touch IGR done — verdict: <strong>${{escHtml(s.verdict || '')}}</strong></span>`;
+          clearInterval(_IGR_AUTO_TIMER);
+        }} else {{
+          statusDiv.innerHTML = `<span class="text-rose-700 font-semibold">IGR failed — ${{escHtml(s.error || 'unknown')}}</span>`;
+          clearInterval(_IGR_AUTO_TIMER);
+        }}
+      }}
+    }} catch (e) {{}}
+  }};
+  pollOnce();
+  _IGR_AUTO_TIMER = setInterval(pollOnce, 1500);
+}}
 function startIgrSessionWatcher(token, idx, checkName, portalUrl) {{
   if (_IGR_POLL_TIMER) clearInterval(_IGR_POLL_TIMER);
   let appliedSig = '';
@@ -3421,6 +3800,7 @@ function startIgrSessionWatcher(token, idx, checkName, portalUrl) {{
     try {{
       const res = await fetch(`/api/igr-session-status/${{encodeURIComponent(token)}}`);
       const st = await res.json();
+      updateIgrIntegratedFromState(st);
       const cardMsg = document.getElementById(`card-msg-${{idx}}`);
       const statusDiv = document.getElementById('verify-status');
       if (st.stage === 'closed' || st.stage === 'error') {{
